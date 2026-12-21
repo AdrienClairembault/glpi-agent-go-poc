@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,7 +9,11 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"sort"
+	"strings"
 	"time"
+
+	"glpi-agent-go/internal/store"
 )
 
 // task is one entry of the GET /Inventory/V2/Tasks response.
@@ -23,6 +28,21 @@ type runOptions struct {
 	resultTimeout    time.Duration
 	noCompress       bool
 	printInventory   bool
+	queryLimits      store.Limits
+}
+
+// runner runs the tasks of one run. The inventory is collected at most once
+// and shared: the inventory task sends it, query tasks run on it.
+type runner struct {
+	st   *State
+	opts runOptions
+
+	inventoryDone bool
+	inventory     []byte // compact JSON
+	inventoryErr  error
+
+	db    *store.Store
+	dbErr error
 }
 
 func runRun(args []string) error {
@@ -34,6 +54,8 @@ func runRun(args []string) error {
 	fs.DurationVar(&opts.resultTimeout, "result-timeout", 5*time.Minute, "maximum duration of a task result upload, server processing included")
 	fs.BoolVar(&opts.noCompress, "no-compress", false, "send task results uncompressed (for debugging)")
 	fs.BoolVar(&opts.printInventory, "print-inventory", false, "print the inventory JSON before sending it")
+	fs.DurationVar(&opts.queryLimits.Timeout, "query-timeout", 5*time.Second, "time limit per query task")
+	fs.IntVar(&opts.queryLimits.MaxRows, "query-max-rows", 1000, "row limit per query task")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -70,18 +92,25 @@ func runRun(args []string) error {
 	}
 	fmt.Printf("%d task(s) to run\n", len(tasksResp.Tasks))
 
+	r := &runner{st: st, opts: opts}
+	defer r.close()
+
 	// Run every task even if one fails, then report the failures.
 	var errs []error
 	for i, t := range tasksResp.Tasks {
 		fmt.Printf("\n== Task %d/%d: %s\n", i+1, len(tasksResp.Tasks), t.Type)
+		var err error
 		switch t.Type {
 		case "inventory":
-			if err := runInventoryTask(st, opts); err != nil {
-				fmt.Fprintln(os.Stderr, "error:", err)
-				errs = append(errs, fmt.Errorf("task %q: %w", t.Type, err))
-			}
+			err = r.inventoryTask()
+		case "query":
+			err = r.queryTask(t.Config)
 		default:
 			fmt.Printf("Skipped: unsupported task type %q\n", t.Type)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			errs = append(errs, fmt.Errorf("task %d (%s): %w", i+1, t.Type, err))
 		}
 	}
 
@@ -91,50 +120,82 @@ func runRun(args []string) error {
 	return nil
 }
 
-func runInventoryTask(st *State, opts runOptions) error {
-	ctx, cancel := context.WithTimeout(context.Background(), opts.inventoryTimeout)
-	inv, err := collectInventory(ctx, opts.glpiInventory, st.DeviceID)
-	cancel()
-	if err != nil {
-		return err
+func (r *runner) close() {
+	if r.db != nil {
+		r.db.Close()
 	}
-	if opts.printInventory {
-		fmt.Println(prettyBody(inv))
-	}
-	return sendTaskResult(st, "inventory", inv, opts)
 }
 
-// sendTaskResult posts a task result to GLPI, gzipped unless disabled.
-func sendTaskResult(st *State, taskType string, result json.RawMessage, opts runOptions) error {
-	body, err := json.Marshal(struct {
-		Task   string          `json:"task"`
-		Result json.RawMessage `json:"result"`
-	}{taskType, result})
-	if err != nil {
-		return err
+// getInventory collects the inventory on first call, then returns the same
+// result (or error) on every later call.
+func (r *runner) getInventory() ([]byte, error) {
+	if !r.inventoryDone {
+		r.inventoryDone = true
+		ctx, cancel := context.WithTimeout(context.Background(), r.opts.inventoryTimeout)
+		r.inventory, r.inventoryErr = collectInventory(ctx, r.opts.glpiInventory, r.st.DeviceID)
+		cancel()
+	}
+	return r.inventory, r.inventoryErr
+}
+
+// getStore loads the inventory into an in-memory SQLite database on first
+// call, then returns the same database (or error) on every later call.
+func (r *runner) getStore() (*store.Store, error) {
+	if r.db != nil || r.dbErr != nil {
+		return r.db, r.dbErr
 	}
 
-	size := humanSize(len(body))
-	encoding := ""
-	if !opts.noCompress {
-		if body, err = gzipBytes(body); err != nil {
-			return fmt.Errorf("compressing task result: %w", err)
+	inv, err := r.getInventory()
+	if err != nil {
+		r.dbErr = fmt.Errorf("no inventory to query: %w", err)
+		return nil, r.dbErr
+	}
+
+	// Numbers as json.Number: big integers stay exact in SQLite.
+	dec := json.NewDecoder(bytes.NewReader(inv))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		r.dbErr = fmt.Errorf("decoding inventory: %w", err)
+		return nil, r.dbErr
+	}
+
+	db, rep, err := store.New(context.Background(), m, store.Options{})
+	if err != nil {
+		r.dbErr = fmt.Errorf("loading inventory into SQLite: %w", err)
+		return nil, r.dbErr
+	}
+	r.db = db
+
+	tables, rows := 0, 0
+	for _, n := range rep.Rows {
+		if n > 0 {
+			tables++
 		}
-		encoding = "gzip"
-		size += fmt.Sprintf(", %s gzipped", humanSize(len(body)))
+		rows += n
 	}
+	fmt.Printf("Inventory loaded into SQLite: %d rows in %d non-empty tables\n", rows, tables)
+	if len(rep.UnknownSections) > 0 {
+		fmt.Fprintf(os.Stderr, "warning: sections not in the inventory schema, not loaded: %s\n", strings.Join(rep.UnknownSections, ", "))
+	}
+	var withUnknown []string
+	for table := range rep.UnknownFields {
+		withUnknown = append(withUnknown, table)
+	}
+	sort.Strings(withUnknown)
+	for _, table := range withUnknown {
+		fmt.Fprintf(os.Stderr, "warning: %s: fields not in the inventory schema, not loaded: %s\n", table, strings.Join(rep.UnknownFields[table], ", "))
+	}
+	return r.db, nil
+}
 
-	endpoint := st.Server + taskResultPath
-	fmt.Printf("POST %s (%s)\n", endpoint, size)
-	resp, err := doRequest(http.MethodPost, endpoint, st.InventoryToken, body, encoding, opts.resultTimeout)
+func (r *runner) inventoryTask() error {
+	inv, err := r.getInventory()
 	if err != nil {
 		return err
 	}
-
-	fmt.Println("Status:", resp.Status)
-	fmt.Println(prettyBody(resp.Body))
-	if !resp.OK() {
-		return fmt.Errorf("server returned %s", resp.Status)
+	if r.opts.printInventory {
+		fmt.Println(prettyBody(inv))
 	}
-	return nil
+	return sendTaskResult(r.st, "inventory", inv, r.opts)
 }
